@@ -7,6 +7,7 @@ import logging
 import pathlib
 import queue
 import random
+import re
 import sys
 import tomllib
 import typing
@@ -15,6 +16,7 @@ import discord
 import discord.app_commands
 import discord.ext.commands  # pyright: ignore[reportMissingTypeStubs]
 import discord.ext.tasks  # pyright: ignore[reportMissingTypeStubs]
+import requests
 
 # I hate this; Docker and relative imports are horrible, but at least it works now
 from boardgame_discord_bot import TOKEN, OWNER, LOG_CHANNEL, CONFIG, LOG_FILE
@@ -37,6 +39,11 @@ pyproject_toml: dict[str, typing.Any] = tomllib.loads(
     pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
 __VERSION__: str = pyproject_toml["project"]["version"]
 """Bot version as Major.Minor.Patch (semantic versioning)."""
+
+# regex patterns
+ROOM_ID_REGEX: str = r"(?:^|\b)\d{4,4}\.(?:u\d{1,1}|eg|\d{2,2})\.\d{3,3}\b"
+MI_ARCHITECT_NAME_REGEX: str = r"(?:^|\b)(?:-\d{1,1}|\d{2,2})\.\d{2,2}\.\d{3,3}\b"
+MW_ARCHITECT_NAME_REGEX: str = r"(?:^|\b)mw (?:U\d{3,3}|\d{4,4})\b"
 
 
 # bot setup
@@ -139,15 +146,7 @@ async def on_message(message: discord.Message) -> None:
     message_text: str = message.content.lower()
     bot_id: int = typing.cast(discord.ClientUser, bot.user).id
     if message.guild:
-        for reaction in CONFIG.reactions:
-            if reaction.phrase in message_text:
-                emoji: discord.Emoji | None = discord.utils.get(
-                    message.guild.emojis, name=random.choice(reaction.guild_emojis))
-                utils.log_reaction(message, reaction)
-                if emoji:
-                    await message.add_reaction(emoji)
-                else:
-                    await message.add_reaction(reaction.fallback_emoji)
+        # check if poll result and create event (if possible)
         if message.type == discord.MessageType.poll_result and message.author.id == bot_id:
             # check if we have only one poll result
             if len(message.embeds[0].fields) > 3:
@@ -173,6 +172,41 @@ async def on_message(message: discord.Message) -> None:
                     fp=io.StringIO(utils.create_ics(
                         kw=kw, start=start_time, end=end_time)),  # type: ignore
                     filename="Spieleabend.ics"))
+                return
+        # check if phrase found and add reactions
+        for reaction in CONFIG.reactions:
+            if reaction.phrase in message_text:
+                emoji: discord.Emoji | None = discord.utils.get(
+                    message.guild.emojis, name=random.choice(reaction.guild_emojis))
+                utils.log_reaction(message, reaction)
+                if emoji:
+                    await message.add_reaction(emoji)
+                else:
+                    await message.add_reaction(reaction.fallback_emoji)
+        # check if we have a room identifier or architect name and answer with nav link
+        room_ids: list[str] = re.findall(ROOM_ID_REGEX, message_text)
+        mi_architect_names: list[str] = re.findall(MI_ARCHITECT_NAME_REGEX,
+                                                   message_text)
+        mw_architect_names: list[str] = re.findall(MW_ARCHITECT_NAME_REGEX,
+                                                   message_text)
+        if message.author.id != bot_id and room_ids or mi_architect_names or mi_architect_names:
+            # get room ids from MI and MW architect names
+            for architect_name in mi_architect_names:
+                floor, finger, number = architect_name.split(".")
+                floor = floor.replace("-", "U").replace("00", "EG")
+                room_ids.append(f"56{finger}.{floor}.{number}")
+            for architect_name in mw_architect_names:
+                architect_name = architect_name.removeprefix("mw ")
+                floor: str = architect_name[0]
+                section: str = architect_name[1]
+                number: str = architect_name[1:]
+                floor = floor.replace("U", "U1").replace("0", "EG")
+                section = section.replace("0", "10")
+                room_ids.append(f"55{section:0>2}.{floor:0>2}.{number}")
+            for room_id in room_ids:
+                room_link: str = f"https://nav.tum.de/room/{room_id.upper()}"
+                if requests.get(room_link, timeout=10).status_code == 200:
+                    await message.reply(room_link)
 
 
 # tasks
@@ -247,7 +281,7 @@ async def quote(interaction: discord.Interaction) -> None:
     await interaction.response.send_modal(ui.QuoteModal(locale, OWNER, channel))
 
 
-# message commands; context_menu can't seem to be properly used ina  Cog
+# message commands; context_menu can't seem to be properly used in a Cog
 @tree.context_menu(name="react")
 @discord.app_commands.guild_only()
 @discord.app_commands.default_permissions()
